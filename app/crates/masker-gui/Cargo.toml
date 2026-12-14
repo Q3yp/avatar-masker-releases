@@ -1,0 +1,19 @@
+[package]
+name = "masker-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0"
+arboard = "3.4"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
+egui = "0.38"
+global-hotkey = "0.11"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+masker-core = { path = "../masker-core" }
+rfd = "0.18"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tray-icon = "0.28"
+xcap = "0.9"

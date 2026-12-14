@@ -1,0 +1,112 @@
+name: Build Windows App (x64)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+
+      - name: Run masker-core unit tests (x64)
+        working-directory: app
+        shell: pwsh
+        run: cargo test -p masker-core --target x86_64-pc-windows-msvc
+
+      - name: Build release binaries (x86_64-pc-windows-msvc)
+        working-directory: app
+        shell: pwsh
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc -p masker-gui
+          cargo build --release --target x86_64-pc-windows-msvc --bin masker-bench
+
+      - name: Verify PE x86_64 architecture and run ONNX smoke check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $guiExe = "app/target/x86_64-pc-windows-msvc/release/masker-gui.exe"
+          $benchExe = "app/target/x86_64-pc-windows-msvc/release/masker-bench.exe"
+
+          # Verify PE header machine type == 0x8664 (AMD64 / x86_64, NOT ARM64 0xAA64)
+          $bytes = [System.IO.File]::ReadAllBytes($guiExe)
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          Write-Host ("PE Machine: 0x{0:X4}" -f $machine)
+          if ($machine -ne 0x8664) {
+            throw ("Expected x86_64 PE machine 0x8664, got 0x{0:X4}" -f $machine)
+          }
+
+          # Verify model loads & runs cleanly on native x86_64 Windows (zero-dependency PNG generator)
+          python -c "import struct, zlib; w=h=640; raw=b''.join(b'\x00'+b'\xf0\xf0\xf0'*w for _ in range(h)); chk=lambda t,d: struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&0xffffffff); open('smoke_x64.png','wb').write(b'\x89PNG\r\n\x1a\n'+chk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,2,0,0,0))+chk(b'IDAT',zlib.compress(raw,1))+chk(b'IEND',b''))"
+          & $benchExe weights/yolox_tiny_masker.onnx smoke_x64.png smoke_x64_out.png colorblock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Force smoke_x64.png, smoke_x64_out.png
+
+      - name: Package portable AvatarMasker-windows-x64.zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = "build_win/AvatarMasker"
+          $outDir = "build_win/out"
+          New-Item -ItemType Directory -Force $stage, $outDir | Out-Null
+
+          $relDir = "app/target/x86_64-pc-windows-msvc/release"
+          Copy-Item "$relDir/masker-gui.exe" "$stage/avatar-masker.exe"
+          Copy-Item "weights/yolox_tiny_masker.onnx" "$stage/yolox_tiny_masker.onnx"
+
+          # Copy any runtime DLLs emitted alongside the release binary (if any)
+          Get-ChildItem "$relDir/*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName $stage
+          }
+
+          $readmeLines = @(
+            "打码助手 (Avatar Masker) - Windows x64 (x86_64) 绿色便携版 v0.2.0",
+            "",
+            "使用方法：",
+            "1. 解压整个文件夹后，双击 avatar-masker.exe 即可运行（纯本地离线，无需联网）。",
+            "2. 默认截图打码快捷键可在右上角设置中自定义；截图后自动识别头像与用户名并写入剪贴板。",
+            "3. 支持样式：马赛克（粒度/灰度可调）、2x2 原色大色块、柔边毛玻璃、高斯模糊、纯色（含调色盘）。",
+            "4. 请保持 avatar-masker.exe 与 yolox_tiny_masker.onnx 位于同一目录。"
+          )
+          $readme = $readmeLines -join "`r`n"
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Resolve-Path $stage) "使用说明.txt"),
+            $readme,
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+
+          Compress-Archive -Path $stage -DestinationPath "$outDir/AvatarMasker-windows-x64.zip" -Force
+          Get-ChildItem $stage
+          Get-ChildItem $outDir
+
+      - name: Upload Windows x64 build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AvatarMasker-windows-x64
+          path: build_win/out/AvatarMasker-windows-x64.zip
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = "windows-v0.2.0-$env:GITHUB_RUN_NUMBER"
+          gh release create $tag `
+            build_win/out/AvatarMasker-windows-x64.zip `
+            --title "Avatar Masker Windows x64 $tag" `
+            --notes "Pure-Rust Windows x64 (x86_64-pc-windows-msvc) portable build bundling YOLOX-Tiny v7 (IoU-aware + giou_cover edge loss, WBF weighted box fusion, 2x2 original-color ColorBlock, Frosted Glass, Mosaic, Blur, Solid HSV color picker). Unzip and run avatar-masker.exe."

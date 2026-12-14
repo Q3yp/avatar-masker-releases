@@ -1,0 +1,14 @@
+[package]
+name = "masker-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+masker-core = { path = "../masker-core" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

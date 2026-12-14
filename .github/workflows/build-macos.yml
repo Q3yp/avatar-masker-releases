@@ -1,0 +1,170 @@
+name: Build macOS App (Apple Silicon)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+
+      - name: Run masker-core unit tests
+        working-directory: app
+        run: |
+          CLANG_RT_DIR="$(xcrun clang --print-resource-dir)/lib/darwin"
+          export MACOSX_DEPLOYMENT_TARGET=13.4
+          export RUSTFLAGS="-L ${CLANG_RT_DIR} -l clang_rt.osx"
+          cargo test -p masker-core
+
+      - name: Build release binary (aarch64-apple-darwin)
+        working-directory: app
+        run: |
+          CLANG_RT_DIR="$(xcrun clang --print-resource-dir)/lib/darwin"
+          export MACOSX_DEPLOYMENT_TARGET=13.4
+          export RUSTFLAGS="-L ${CLANG_RT_DIR} -l clang_rt.osx"
+          cargo build --release --target aarch64-apple-darwin -p masker-gui
+
+      - name: Generate macOS AppIcon.icns
+        run: |
+          python3 - <<'PY'
+          import os, struct, subprocess, zlib
+          from pathlib import Path
+
+          def write_png(path: Path, size: int) -> None:
+              raw = bytearray()
+              r_corner = int(size * 0.22)
+              pad = int(size * 0.22)
+              inner = size - pad * 2
+              cell = max(1, inner // 3)
+              gap = max(1, int(size * 0.03))
+              for y in range(size):
+                  raw.append(0)
+                  for x in range(size):
+                      dx = r_corner - x if x < r_corner else (x - (size - 1 - r_corner) if x >= size - r_corner else 0)
+                      dy = r_corner - y if y < r_corner else (y - (size - 1 - r_corner) if y >= size - r_corner else 0)
+                      if dx * dx + dy * dy > r_corner * r_corner:
+                          raw.extend((0, 0, 0, 0))
+                          continue
+                      col = (24, 27, 34, 255)
+                      if pad <= x < pad + cell * 3 and pad <= y < pad + cell * 3:
+                          gx = (x - pad) // cell
+                          gy = (y - pad) // cell
+                          lx = (x - pad) % cell
+                          ly = (y - pad) % cell
+                          if lx < cell - gap and ly < cell - gap:
+                              m = (gx + gy) % 3
+                              if m == 0:
+                                  col = (7, 193, 96, 255)
+                              elif m == 1:
+                                  col = (236, 240, 246, 255)
+                              else:
+                                  col = (108, 120, 138, 255)
+                      raw.extend(col)
+
+              def chunk(tag: bytes, data: bytes) -> bytes:
+                  return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+              ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+              png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b"")
+              path.write_bytes(png)
+
+          iconset = Path("build_mac/AppIcon.iconset")
+          iconset.mkdir(parents=True, exist_ok=True)
+          for sz in [16, 32, 128, 256, 512]:
+              write_png(iconset / f"icon_{sz}x{sz}.png", sz)
+              write_png(iconset / f"icon_{sz}x{sz}@2x.png", sz * 2)
+          subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", "build_mac/AppIcon.icns"], check=True)
+          PY
+
+      - name: Assemble AvatarMasker.app bundle and DMG
+        run: |
+          set -euo pipefail
+          APP="build_mac/AvatarMasker.app"
+          rm -rf "$APP"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+          cp "app/target/aarch64-apple-darwin/release/masker-gui" "$APP/Contents/MacOS/avatar-masker"
+          chmod +x "$APP/Contents/MacOS/avatar-masker"
+          cp "weights/yolox_tiny_masker.onnx" "$APP/Contents/Resources/yolox_tiny_masker.onnx"
+          cp "build_mac/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+
+          cat > "$APP/Contents/Info.plist" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>zh_CN</string>
+            <key>CFBundleDisplayName</key>
+            <string>打码助手</string>
+            <key>CFBundleExecutable</key>
+            <string>avatar-masker</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.avatarmasker.desktop</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>AvatarMasker</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>0.2.0</string>
+            <key>CFBundleVersion</key>
+            <string>2</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>13.4</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>NSScreenCaptureUsageDescription</key>
+            <string>需要录屏权限以进行区域截图并自动打码头像与用户名（纯本地离线处理）。</string>
+          </dict>
+          </plist>
+          EOF
+
+          # Ad-hoc sign so Apple Silicon macOS accepts the binary cleanly
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
+
+          # Create drag-to-Applications DMG + ZIP
+          mkdir -p build_mac/dmg_stage build_mac/out
+          cp -R "$APP" build_mac/dmg_stage/
+          ln -s /Applications build_mac/dmg_stage/Applications
+          hdiutil create -volname "打码助手" -srcfolder build_mac/dmg_stage -ov -format UDZO build_mac/out/AvatarMasker-macos-arm64.dmg
+          ditto -c -k --keepParent "$APP" build_mac/out/AvatarMasker-macos-arm64.zip
+          ls -lh build_mac/out/
+
+      - name: Upload macOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AvatarMasker-macos-arm64
+          path: |
+            build_mac/out/AvatarMasker-macos-arm64.dmg
+            build_mac/out/AvatarMasker-macos-arm64.zip
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="macos-v0.2.0-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" \
+            build_mac/out/AvatarMasker-macos-arm64.dmg \
+            build_mac/out/AvatarMasker-macos-arm64.zip \
+            --title "Avatar Masker macOS (Apple Silicon) $TAG" \
+            --notes "Pure-Rust macOS Apple Silicon build bundling YOLOX-Tiny v7 (IoU-aware + giou_cover edge loss, WBF weighted box fusion, 2x2 original-color ColorBlock, Frosted Glass, Mosaic, Blur, Solid HSV color picker). Note: ad-hoc signed; if Gatekeeper warns on first launch, run \`xattr -cr /Applications/AvatarMasker.app\`."
